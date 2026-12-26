@@ -1,0 +1,1876 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<title>修勾安检官·汪星海关</title>
+<style>
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+    -webkit-tap-highlight-color: transparent;
+    -webkit-touch-callout: none;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #0d1626;
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    touch-action: manipulation;
+  }
+  #stage-wrap {
+    position: fixed;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: radial-gradient(circle at 50% 25%, #1d3254 0%, #0b1322 82%);
+  }
+  canvas {
+    display: block;
+    touch-action: manipulation;
+    box-shadow: 0 22px 70px rgba(0, 0, 0, 0.65);
+  }
+</style>
+</head>
+<body>
+<div id="stage-wrap">
+  <canvas id="game"></canvas>
+</div>
+<script>
+(() => {
+  'use strict';
+
+  // =========================================================================
+  // 1. 常量与精品视觉色板（复古航空海关蓝 × 暖羊皮纸 × 赛博 X 光青 × 警示印章红绿）
+  // =========================================================================
+  const W = 720;
+  const H = 1280;
+  const SAFE_RIGHT = 588;
+  const ROUND_SECONDS = 60;
+  const MAX_LIVES = 3;
+  const BEST_KEY = 'xiugou_customs_best_v1';
+
+  const C = {
+    hallTop: '#13243E',
+    hallBot: '#1E3960',
+    glassTint: 'rgba(173, 219, 255, 0.14)',
+    deskTop: '#C9A27A',
+    deskEdge: '#8D6642',
+    deskDark: '#593D23',
+    paper: '#FBF4E4',
+    paperLine: '#E2D4B7',
+    passportNavy: '#1D3557',
+    xrayBg: '#071B24',
+    xrayCyan: '#38F3FF',
+    xrayDanger: '#FF4757',
+    passGreen: '#22C55E',
+    passGreenDark: '#15803D',
+    denyRed: '#EF4444',
+    denyRedDark: '#B91C1C',
+    gold: '#FFD23F',
+    ink: '#151B26',
+    white: '#FFFFFF'
+  };
+
+  // =========================================================================
+  // 2. Canvas DPR 初始化 + 程序化离屏材质纹理（纸纹与扫描线，零外链提质感）
+  // =========================================================================
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d', { alpha: false });
+  let viewScale = 1;
+  let dpr = 1;
+
+  function resizeCanvas() {
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const ratio = W / H;
+    let cssW = vw;
+    let cssH = vh;
+    if (vw / vh > ratio) {
+      cssH = vh;
+      cssW = Math.round(vh * ratio);
+    } else {
+      cssW = vw;
+      cssH = Math.round(vw / ratio);
+    }
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    canvas.style.width = cssW + 'px';
+    canvas.style.height = cssH + 'px';
+    canvas.width = Math.round(W * dpr);
+    canvas.height = Math.round(H * dpr);
+    viewScale = cssW / W;
+  }
+  window.addEventListener('resize', resizeCanvas);
+  resizeCanvas();
+
+  // 程序化复古纸纹图案（让护照本拥有真实印刷质感）
+  const paperPattern = (() => {
+    const pc = document.createElement('canvas');
+    pc.width = 96;
+    pc.height = 96;
+    const pctx = pc.getContext('2d');
+    pctx.fillStyle = C.paper;
+    pctx.fillRect(0, 0, 96, 96);
+    for (let i = 0; i < 240; i++) {
+      const x = Math.random() * 96;
+      const y = Math.random() * 96;
+      pctx.fillStyle = i % 2 === 0 ? 'rgba(130, 95, 50, 0.045)' : 'rgba(255, 255, 255, 0.14)';
+      pctx.fillRect(x, y, 2, 2);
+    }
+    return ctx.createPattern(pc, 'repeat');
+  })();
+
+  // =========================================================================
+  // 3. 电影级 WebAudio 零外链合成音效引擎 + 震动反馈
+  // =========================================================================
+  const AudioEngine = {
+    ctx: null,
+    muted: false,
+    noiseBuf: null,
+
+    unlock() {
+      if (!this.ctx) {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (!AC) return;
+        this.ctx = new AC();
+        const len = this.ctx.sampleRate * 0.4;
+        const buf = this.ctx.createBuffer(1, len, this.ctx.sampleRate);
+        const d = buf.getChannelData(0);
+        for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
+        this.noiseBuf = buf;
+      }
+      if (this.ctx && this.ctx.state === 'suspended') {
+        this.ctx.resume().catch(() => {});
+      }
+    },
+
+    vibrate(pat) {
+      if (this.muted) return;
+      try {
+        if (navigator && typeof navigator.vibrate === 'function') navigator.vibrate(pat);
+      } catch (_) {}
+    },
+
+    // 纸张滑入沙沙声
+    playPaperSlide() {
+      if (this.muted || !this.ctx || !this.noiseBuf) return;
+      const now = this.ctx.currentTime;
+      const src = this.ctx.createBufferSource();
+      src.buffer = this.noiseBuf;
+      const f = this.ctx.createBiquadFilter();
+      f.type = 'bandpass';
+      f.frequency.setValueAtTime(1400, now);
+      f.frequency.exponentialRampToValueAtTime(2800, now + 0.14);
+      f.Q.value = 1.4;
+      const g = this.ctx.createGain();
+      g.gain.setValueAtTime(0.001, now);
+      g.gain.linearRampToValueAtTime(0.09, now + 0.03);
+      g.gain.exponentialRampToValueAtTime(0.001, now + 0.16);
+      src.connect(f).connect(g).connect(this.ctx.destination);
+      src.start(now);
+      src.stop(now + 0.17);
+    },
+
+    // 实木印章重砸“啪！”
+    playStamp() {
+      this.vibrate([22]);
+      if (this.muted || !this.ctx) return;
+      const now = this.ctx.currentTime;
+      const osc = this.ctx.createOscillator();
+      const g = this.ctx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(160, now);
+      osc.frequency.exponentialRampToValueAtTime(46, now + 0.09);
+      g.gain.setValueAtTime(0.32, now);
+      g.gain.exponentialRampToValueAtTime(0.001, now + 0.11);
+      osc.connect(g).connect(this.ctx.destination);
+      osc.start(now);
+      osc.stop(now + 0.12);
+
+      if (this.noiseBuf) {
+        const src = this.ctx.createBufferSource();
+        src.buffer = this.noiseBuf;
+        const f = this.ctx.createBiquadFilter();
+        f.type = 'lowpass';
+        f.frequency.value = 1200;
+        const ng = this.ctx.createGain();
+        ng.gain.setValueAtTime(0.22, now);
+        ng.gain.exponentialRampToValueAtTime(0.001, now + 0.07);
+        src.connect(f).connect(ng).connect(this.ctx.destination);
+        src.start(now);
+        src.stop(now + 0.08);
+      }
+    },
+
+    // 判对清脆升调 + 抓贼警笛
+    playCorrect(streak, arrested) {
+      this.vibrate(arrested ? [20, 28, 36] : [18]);
+      if (this.muted || !this.ctx) return;
+      const now = this.ctx.currentTime;
+      const boost = Math.min(streak, 10) * 32;
+      if (arrested) {
+        // 铁栏杆哐当 + 短促警报双音
+        const freqs = [780, 1040];
+        freqs.forEach((f, idx) => {
+          const t = now + 0.05 + idx * 0.085;
+          const osc = this.ctx.createOscillator();
+          const g = this.ctx.createGain();
+          osc.type = 'square';
+          osc.frequency.setValueAtTime(f, t);
+          g.gain.setValueAtTime(0.08, t);
+          g.gain.exponentialRampToValueAtTime(0.001, t + 0.08);
+          osc.connect(g).connect(this.ctx.destination);
+          osc.start(t);
+          osc.stop(t + 0.09);
+        });
+      }
+      [587.33 + boost, 880 + boost * 1.2].forEach((f, i) => {
+        const t = now + 0.04 + i * 0.065;
+        const osc = this.ctx.createOscillator();
+        const g = this.ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(f, t);
+        g.gain.setValueAtTime(0.18, t);
+        g.gain.exponentialRampToValueAtTime(0.001, t + 0.22);
+        osc.connect(g).connect(this.ctx.destination);
+        osc.start(t);
+        osc.stop(t + 0.24);
+      });
+    },
+
+    // 判错低沉蜂鸣
+    playWrong() {
+      this.vibrate([70, 35, 70]);
+      if (this.muted || !this.ctx) return;
+      const now = this.ctx.currentTime;
+      [210, 155].forEach((f, i) => {
+        const t = now + i * 0.11;
+        const osc = this.ctx.createOscillator();
+        const g = this.ctx.createGain();
+        osc.type = 'sawtooth';
+        osc.frequency.setValueAtTime(f, t);
+        g.gain.setValueAtTime(0.14, t);
+        g.gain.exponentialRampToValueAtTime(0.001, t + 0.16);
+        osc.connect(g).connect(this.ctx.destination);
+        osc.start(t);
+        osc.stop(t + 0.17);
+      });
+    },
+
+    playTick(urgent) {
+      if (this.muted || !this.ctx) return;
+      const now = this.ctx.currentTime;
+      const osc = this.ctx.createOscillator();
+      const g = this.ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(urgent ? 920 : 680, now);
+      g.gain.setValueAtTime(urgent ? 0.12 : 0.06, now);
+      g.gain.exponentialRampToValueAtTime(0.001, now + 0.07);
+      osc.connect(g).connect(this.ctx.destination);
+      osc.start(now);
+      osc.stop(now + 0.08);
+    },
+
+    playFinish() {
+      this.vibrate([35, 35, 80]);
+      if (this.muted || !this.ctx) return;
+      const now = this.ctx.currentTime;
+      [523.25, 659.25, 783.99, 1046.5].forEach((f, i) => {
+        const t = now + i * 0.085;
+        const osc = this.ctx.createOscillator();
+        const g = this.ctx.createGain();
+        osc.type = 'triangle';
+        osc.frequency.setValueAtTime(f, t);
+        g.gain.setValueAtTime(0.2, t);
+        g.gain.exponentialRampToValueAtTime(0.001, t + 0.34);
+        osc.connect(g).connect(this.ctx.destination);
+        osc.start(t);
+        osc.stop(t + 0.36);
+      });
+    }
+  };
+
+  // =========================================================================
+  // 4. 6 大抖音顶流抽象动物旅客数据库 + 爆笑证件/行李生成器
+  // =========================================================================
+  const SPECIES = [
+    {
+      id: 'shiba', name: '修勾柴犬', code: 'SHIBA',
+      fur: '#E09A4B', belly: '#FDECD2', dark: '#A66321',
+      names: ['王大柴', '修勾本勾', '旺财996', '柴总', '狗蛋儿']
+    },
+    {
+      id: 'cat', name: '邪恶银渐层', code: 'CAT',
+      fur: '#B8C4D0', belly: '#F1F5F9', dark: '#64748B',
+      names: ['哈基米', '喵霸天', '绝育刺客', '银渐层大王', '咪咪子']
+    },
+    {
+      id: 'capy', name: '佛系水豚', code: 'CAPY',
+      fur: '#A67248', belly: '#D6A678', dark: '#6E4726',
+      names: ['卡皮巴拉', '淡定哥', '顶橘大师', '泡澡专员', '豚师傅']
+    },
+    {
+      id: 'goose', name: '嚣张大白鹅', code: 'GOOSE',
+      fur: '#F8FAFC', belly: '#E2E8F0', dark: '#FF7A24',
+      names: ['村口鹅霸', '嘎嘎侠', '铁锅克星', '鹅厂高管', '大白鹅']
+    },
+    {
+      id: 'monkey', name: '打工吗喽', code: 'MONKEY',
+      fur: '#8E5834', belly: '#F3D2B3', dark: '#543018',
+      names: ['早八吗喽', '牛马专员', '脆皮打工人', '猿猴小王', '吗喽本喽']
+    },
+    {
+      id: 'whale', name: '摸鱼大肥鲸', code: 'WHALE',
+      fur: '#4FA8E8', belly: '#EAF6FF', dark: '#24669E',
+      names: ['大肥鲸', '算力摸鱼王', '蓝鲸特派员', '深海卷王']
+    }
+  ];
+
+  const DESTINATIONS = ['巴厘岛躺平', '温泉度假村', '马尔代夫', '快乐老家', '烤鸭之都', '免签摸鱼岛'];
+
+  const SAFE_ITEMS = [
+    { id: 'orange', label: '新鲜小橘子', icon: 'orange' },
+    { id: 'coffee', label: '续命冰美式', icon: 'coffee' },
+    { id: 'slipper', label: '人字拖鞋', icon: 'slipper' },
+    { id: 'camera', label: '拍立得相机', icon: 'camera' },
+    { id: 'pillow', label: '午睡U型枕', icon: 'pillow' }
+  ];
+
+  const CONTRABAND_ITEMS = [
+    { id: 'bomb', label: '土制黑炸弹', icon: 'bomb', flawText: '行李夹带【土制黑炸弹】！' },
+    { id: 'knife', label: '40米大菜刀', icon: 'knife', flawText: '行李偷藏【40米大菜刀】！' },
+    { id: 'duck', label: '走私大烤鸭', icon: 'duck', flawText: '走私违禁【香味大烤鸭】！' },
+    { id: 'fish', label: '生化臭鳜鱼', icon: 'fish', flawText: '携带生化级【臭鳜鱼】！' }
+  ];
+
+  const GOOD_QUOTES = [
+    '安检哥辛苦，我纯良民！',
+    '去度假躺平，行李干干净净~',
+    '情绪极其稳定，随便查！',
+    '刚攒够年假，求快放行！',
+    '证件行李全合规，请过目~'
+  ];
+
+  const SUS_QUOTES = [
+    '别看X光了，里面都是特产…',
+    '哈哈这照片是我瘦的时候拍的！',
+    '通缉令？那肯定是我双胞胎！',
+    '快盖章吧，飞机要起飞了！',
+    '证件稍微旧了一点点，能用吧？'
+  ];
+
+  const ARREST_QUOTES = [
+    '别抓我！烤鸭是给奶奶带的！',
+    '坏了，这届修勾眼太尖了！',
+    '我就知道拼夕夕假证不靠谱…',
+    '放开我！我还要去巴厘岛呢！'
+  ];
+
+  function pick(arr) { return arr[Math.floor(Math.random() * arr.length)]; }
+
+  // =========================================================================
+  // 5. 游戏核心状态机
+  // =========================================================================
+  function loadBest() {
+    try {
+      const v = parseInt(localStorage.getItem(BEST_KEY) || '0', 10);
+      return Number.isFinite(v) && v > 0 ? v : 0;
+    } catch (_) { return 0; }
+  }
+  function saveBest(v) {
+    try { localStorage.setItem(BEST_KEY, String(v)); } catch (_) {}
+  }
+
+  const state = {
+    phase: 'ready', // 'ready' | 'playing' | 'gameover'
+    timeLeft: ROUND_SECONDS,
+    lastWholeSec: ROUND_SECONDS,
+    lives: MAX_LIVES,
+    score: 0,
+    best: loadBest(),
+    newBest: false,
+    streak: 0,
+    maxStreak: 0,
+    checkedCount: 0,
+    correctCount: 0,
+    arrestCount: 0,
+    paused: false,
+    clock: 0,
+    shake: 0,
+    sirenTimer: 0,
+    flashAlpha: 0,
+    flashColor: '#22C55E',
+    gameoverLockUntil: 0,
+
+    // 今日通缉令（每隔 4 位旅客随机换一次，保持新鲜感）
+    wantedSpecies: SPECIES[1], // 戴红墨镜的通缉犯
+
+    // 当前旅客与转场演出
+    traveler: null,
+    verdictLock: false,
+    stampAnim: null,     // { type: 'pass'|'deny', t: 0, angle: -0.18 }
+    barsDrop: 0,         // 0..1 抓人铁栏杆落下进度
+    feedbackBanner: null, // { ok, title, detail, timer }
+
+    // 粒子与飘字
+    particles: [],
+    popups: []
+  };
+
+  // 安全区按钮坐标（严格避开右侧 x > 590 与底部 y > 1095）
+  const MUTE_BTN = { x: 296, y: 42, w: 46, h: 46 };
+  const PASS_BTN = { x: 36, y: 964, w: 256, h: 98 };
+  const DENY_BTN = { x: 312, y: 964, w: 256, h: 98 };
+  const RESTART_BTN = { x: 102, y: 800, w: 396, h: 86 };
+
+  function spawnParticles(x, y, color, count) {
+    for (let i = 0; i < count; i++) {
+      const a = Math.random() * Math.PI * 2;
+      const sp = 90 + Math.random() * 260;
+      state.particles.push({
+        x, y,
+        vx: Math.cos(a) * sp,
+        vy: Math.sin(a) * sp - 110,
+        size: 4 + Math.random() * 6,
+        color,
+        life: 0.45 + Math.random() * 0.4,
+        maxLife: 0.85
+      });
+    }
+  }
+
+  function addPopup(x, y, text, color, size) {
+    state.popups.push({ x, y, text, color, size: size || 38, life: 1.0, maxLife: 1.0 });
+  }
+
+  function generateTraveler() {
+    // 每 5 个旅客刷新一次通缉令目标物种
+    if (state.checkedCount > 0 && state.checkedCount % 5 === 0) {
+      state.wantedSpecies = pick(SPECIES);
+    }
+
+    const actualSpecies = pick(SPECIES);
+    // 约 52% 概率是有破绽的坏蛋，48% 是清白良民
+    const isSuspicious = state.checkedCount === 0 ? true : Math.random() < 0.54;
+
+    let flawType = 'none';
+    let flawReason = '证件与行李完全合规！';
+    let passportSpecies = actualSpecies;
+    let expiryText = '2029-12-31';
+    let isFakeSeal = false;
+    let wearingWantedShades = false;
+    let bagItem = pick(SAFE_ITEMS);
+    let bagDanger = false;
+
+    if (isSuspicious) {
+      // 第 1 位旅客必出最直观的【违禁品】或【物种不符】，确保 3 秒一眼看懂规则！
+      const pool = state.checkedCount === 0
+        ? ['contraband', 'mismatch']
+        : ['contraband', 'mismatch', 'expired', 'fake', 'wanted'];
+      flawType = pick(pool);
+
+      if (flawType === 'contraband') {
+        const bad = pick(CONTRABAND_ITEMS);
+        bagItem = bad;
+        bagDanger = true;
+        flawReason = bad.flawText;
+      } else if (flawType === 'mismatch') {
+        const others = SPECIES.filter((s) => s.id !== actualSpecies.id);
+        passportSpecies = pick(others);
+        flawReason = `本人是【${actualSpecies.name}】，护照却写【${passportSpecies.name}】！`;
+      } else if (flawType === 'expired') {
+        expiryText = pick(['2021-04-01', '1999-02-30', '2023-11-11']);
+        flawReason = `护照早已过期（${expiryText}）！`;
+      } else if (flawType === 'fake') {
+        isFakeSeal = true;
+        flawReason = '护照竟盖着【拼夕夕假证】印章！';
+      } else if (flawType === 'wanted') {
+        // 让旅客化身今日通缉令物种并戴着招牌红墨镜
+        passportSpecies = state.wantedSpecies;
+        wearingWantedShades = true;
+        flawReason = `撞脸今日【红墨镜通缉犯】！`;
+      }
+    }
+
+    const finalActual = flawType === 'wanted' ? state.wantedSpecies : actualSpecies;
+    const finalPassport = flawType === 'mismatch' ? passportSpecies : finalActual;
+
+    state.traveler = {
+      actual: finalActual,
+      passportSpecies: finalPassport,
+      name: pick(finalPassport.names),
+      dest: pick(DESTINATIONS),
+      expiry: expiryText,
+      isFakeSeal,
+      wearingWantedShades,
+      bagItem,
+      bagDanger,
+      shouldPass: !isSuspicious,
+      flawType,
+      flawReason,
+      quote: isSuspicious ? pick(SUS_QUOTES) : pick(GOOD_QUOTES),
+      nervous: isSuspicious && Math.random() < 0.72,
+      enterT: 0,       // 0 -> 1 弹簧滑入动画
+      exitDir: 0,      // 0=停在窗口, 1=放行向右离开, -1=被抓下沉/锁走
+      exitT: 0,
+      blinkPhase: Math.random() * 5,
+      xrayScan: 0
+    };
+    state.verdictLock = false;
+    state.stampAnim = null;
+    state.barsDrop = 0;
+    AudioEngine.playPaperSlide();
+  }
+
+  function resetGame(startNow) {
+    state.phase = startNow ? 'playing' : 'ready';
+    state.timeLeft = ROUND_SECONDS;
+    state.lastWholeSec = ROUND_SECONDS;
+    state.lives = MAX_LIVES;
+    state.score = 0;
+    state.newBest = false;
+    state.streak = 0;
+    state.maxStreak = 0;
+    state.checkedCount = 0;
+    state.correctCount = 0;
+    state.arrestCount = 0;
+    state.shake = 0;
+    state.sirenTimer = 0;
+    state.flashAlpha = 0;
+    state.feedbackBanner = null;
+    state.particles = [];
+    state.popups = [];
+    state.wantedSpecies = pick(SPECIES);
+    generateTraveler();
+  }
+
+  function submitVerdict(action) {
+    // action: 'pass' | 'deny'
+    if (state.verdictLock || !state.traveler) return;
+    if (state.phase === 'ready') state.phase = 'playing';
+    if (state.phase !== 'playing') return;
+
+    state.verdictLock = true;
+    const tr = state.traveler;
+    const isCorrect = (action === 'pass' && tr.shouldPass) || (action === 'deny' && !tr.shouldPass);
+
+    state.checkedCount += 1;
+    state.stampAnim = { type: action, t: 0, angle: (Math.random() - 0.5) * 0.24 };
+    AudioEngine.playStamp();
+    state.shake = 0.16;
+
+    if (isCorrect) {
+      state.correctCount += 1;
+      state.streak += 1;
+      if (state.streak > state.maxStreak) state.maxStreak = state.streak;
+
+      const mult = state.streak >= 5 ? 2 : (state.streak >= 3 ? 1.5 : 1);
+      const pts = Math.round(100 * mult);
+      state.score += pts;
+      if (state.score > state.best) {
+        state.best = state.score;
+        state.newBest = true;
+        saveBest(state.best);
+      }
+
+      // 连续判对每 4 次奖励 +3 秒时间！
+      let bonusText = '';
+      if (state.streak % 4 === 0) {
+        state.timeLeft = Math.min(ROUND_SECONDS, state.timeLeft + 3);
+        bonusText = ' +3s!';
+      }
+
+      const arrested = action === 'deny';
+      if (arrested) {
+        state.arrestCount += 1;
+        state.sirenTimer = 0.65;
+        tr.quote = pick(ARREST_QUOTES);
+        tr.exitDir = -1;
+      } else {
+        tr.quote = '谢谢修勾警官！拜拜~';
+        tr.exitDir = 1;
+      }
+
+      AudioEngine.playCorrect(state.streak, arrested);
+      state.flashAlpha = 0.18;
+      state.flashColor = arrested ? '#38BDF8' : C.passGreen;
+      spawnParticles(arrested ? 440 : 164, 960, arrested ? C.gold : C.passGreen, 22);
+      addPopup(300, 480, `+${pts}${state.streak >= 3 ? ` 🔥${state.streak}连判` : ''}${bonusText}`, C.gold, 42);
+
+      state.feedbackBanner = {
+        ok: true,
+        title: arrested ? '🚨 精准拿下！' : '✅ 放行无误！',
+        detail: arrested ? tr.flawReason : '清白良民，顺利登机！',
+        timer: 0.72
+      };
+    } else {
+      state.streak = 0;
+      state.lives -= 1;
+      tr.exitDir = action === 'pass' ? 1 : -1;
+      AudioEngine.playWrong();
+      state.shake = 0.35;
+      state.flashAlpha = 0.28;
+      state.flashColor = C.denyRed;
+      spawnParticles(300, 560, C.denyRed, 18);
+
+      const errDetail = tr.shouldPass
+        ? '冤枉好人啦！他证件和行李全合规！'
+        : `漏网之鱼！${tr.flawReason}`;
+      addPopup(300, 480, '失误 -1❤️', C.denyRed, 42);
+      state.feedbackBanner = {
+        ok: false,
+        title: '❌ 安检失误！',
+        detail: errDetail,
+        timer: 1.25
+      };
+
+      if (state.lives <= 0) {
+        setTimeout(() => {
+          if (state.phase === 'playing') {
+            state.phase = 'gameover';
+            state.gameoverLockUntil = performance.now() + 420;
+            AudioEngine.playFinish();
+          }
+        }, 780);
+        return;
+      }
+    }
+
+    // 演出播完立刻丝滑切换下一位旅客
+    const delay = isCorrect ? 660 : 1120;
+    setTimeout(() => {
+      if (state.phase === 'playing' && state.lives > 0 && state.timeLeft > 0) {
+        generateTraveler();
+      }
+    }, delay);
+  }
+
+  function getRank(score) {
+    if (score >= 1600) return { title: '汪星大侦探', badge: '👑', desc: '火眼金睛！连一只走私烤鸭都逃不过你！' };
+    if (score >= 950)  return { title: '铁面修勾警长', badge: '🐕', desc: '盖章带风，海关年度优秀员工非你莫属！' };
+    if (score >= 450)  return { title: '摸鱼安检员', badge: '🕶️', desc: '看证还行，偶尔放走一两个可疑分子~' };
+    return { title: '放走通缉犯被开除', badge: '📦', desc: '局长血压已拉满，请重新上岗戴好眼镜！' };
+  }
+
+  // =========================================================================
+  // 6. 纯单击输入处理（主指单击，彻底无长按/拖动/双击冲突）
+  // =========================================================================
+  function getPt(e) {
+    const rect = canvas.getBoundingClientRect();
+    return {
+      x: (e.clientX - rect.left) / viewScale,
+      y: (e.clientY - rect.top) / viewScale
+    };
+  }
+  function inRect(p, r) {
+    return p.x >= r.x && p.x <= r.x + r.w && p.y >= r.y && p.y <= r.y + r.h;
+  }
+
+  canvas.addEventListener('pointerdown', (e) => {
+    if (e.isPrimary === false) return;
+    e.preventDefault();
+    AudioEngine.unlock();
+    const pt = getPt(e);
+
+    if (inRect(pt, MUTE_BTN)) {
+      AudioEngine.muted = !AudioEngine.muted;
+      return;
+    }
+
+    if (state.phase === 'gameover') {
+      if (performance.now() < state.gameoverLockUntil) return;
+      if (inRect(pt, RESTART_BTN) || pt.x < SAFE_RIGHT) {
+        resetGame(true);
+      }
+      return;
+    }
+
+    if (inRect(pt, PASS_BTN)) {
+      submitVerdict('pass');
+      return;
+    }
+    if (inRect(pt, DENY_BTN)) {
+      submitVerdict('deny');
+      return;
+    }
+  }, { passive: false });
+
+  document.addEventListener('visibilitychange', () => {
+    state.paused = document.hidden;
+    if (document.hidden && AudioEngine.ctx && AudioEngine.ctx.state === 'running') {
+      AudioEngine.ctx.suspend().catch(() => {});
+    } else if (!document.hidden && AudioEngine.ctx && AudioEngine.ctx.state === 'suspended' && !AudioEngine.muted) {
+      AudioEngine.ctx.resume().catch(() => {});
+    }
+  });
+  window.addEventListener('blur', () => { state.paused = true; });
+  window.addEventListener('focus', () => { state.paused = false; });
+
+  window.addEventListener('keydown', (e) => {
+    if (e.repeat) return;
+    AudioEngine.unlock();
+    if (state.phase === 'gameover') {
+      if (e.code === 'Space' && performance.now() >= state.gameoverLockUntil) resetGame(true);
+      return;
+    }
+    if (e.code === 'ArrowLeft' || e.code === 'KeyA') submitVerdict('pass');
+    if (e.code === 'ArrowRight' || e.code === 'KeyD') submitVerdict('deny');
+  });
+
+  // =========================================================================
+  // 7. 主更新循环
+  // =========================================================================
+  function update(dt) {
+    if (state.paused) return;
+    state.clock += dt;
+
+    if (state.shake > 0) state.shake = Math.max(0, state.shake - dt);
+    if (state.sirenTimer > 0) state.sirenTimer = Math.max(0, state.sirenTimer - dt);
+    if (state.flashAlpha > 0) state.flashAlpha = Math.max(0, state.flashAlpha - dt * 1.6);
+
+    if (state.feedbackBanner) {
+      state.feedbackBanner.timer -= dt;
+      if (state.feedbackBanner.timer <= 0) state.feedbackBanner = null;
+    }
+
+    if (state.stampAnim) {
+      state.stampAnim.t = Math.min(1, state.stampAnim.t + dt * 7.5);
+    }
+
+    if (state.traveler) {
+      const tr = state.traveler;
+      tr.enterT = Math.min(1, tr.enterT + dt * 3.8);
+      tr.xrayScan = (tr.xrayScan + dt * 0.9) % 1;
+      if (tr.exitDir !== 0) {
+        tr.exitT = Math.min(1, tr.exitT + dt * 2.8);
+        if (tr.exitDir === -1) {
+          state.barsDrop = Math.min(1, state.barsDrop + dt * 7.5);
+        }
+      }
+    }
+
+    // 倒计时
+    if (state.phase === 'playing') {
+      state.timeLeft -= dt;
+      if (state.timeLeft <= 0) {
+        state.timeLeft = 0;
+        state.phase = 'gameover';
+        state.gameoverLockUntil = performance.now() + 420;
+        AudioEngine.playFinish();
+      } else {
+        const whole = Math.ceil(state.timeLeft);
+        if (whole < state.lastWholeSec) {
+          state.lastWholeSec = whole;
+          if (whole <= 10) AudioEngine.playTick(whole <= 5);
+        }
+      }
+    }
+
+    for (let i = state.particles.length - 1; i >= 0; i--) {
+      const p = state.particles[i];
+      p.life -= dt;
+      if (p.life <= 0) { state.particles.splice(i, 1); continue; }
+      p.vy += 680 * dt;
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+    }
+    for (let i = state.popups.length - 1; i >= 0; i--) {
+      const pop = state.popups[i];
+      pop.life -= dt;
+      pop.y -= 58 * dt;
+      if (pop.life <= 0) state.popups.splice(i, 1);
+    }
+  }
+
+  // =========================================================================
+  // 8. 精品矢量插画绘制器（6 大抽象动物旅客 + X 光行李物件 + 护照印章）
+  // =========================================================================
+  function roundRect(c, x, y, w, h, r) {
+    c.beginPath();
+    c.moveTo(x + r, y);
+    c.arcTo(x + w, y, x + w, y + h, r);
+    c.arcTo(x + w, y + h, x, y + h, r);
+    c.arcTo(x, y + h, x, y, r);
+    c.arcTo(x, y, x + w, y, r);
+    c.closePath();
+  }
+
+  function easeOutBack(x) {
+    const c1 = 1.70158;
+    const c3 = c1 + 1;
+    return 1 + c3 * Math.pow(x - 1, 3) + c1 * Math.pow(x - 1, 2);
+  }
+
+  // 高精致度动物头像/半身插画（复用于大窗旅客、护照照片、通缉令！）
+  function drawAnimalCharacter(species, cx, cy, scale, opts) {
+    const o = opts || {};
+    const blink = o.blink || false;
+    const shades = o.shades || false;
+    const nervous = o.nervous || false;
+    const shocked = o.shocked || false;
+
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.scale(scale, scale);
+
+    ctx.strokeStyle = C.ink;
+    ctx.lineWidth = 5;
+    ctx.lineJoin = 'round';
+    ctx.lineCap = 'round';
+
+    // 衣服/肩膀（非照片缩略图时画可爱衬衫/卫衣）
+    if (!o.headOnly) {
+      ctx.fillStyle = species.id === 'whale' ? '#1E3A5F' : (species.id === 'goose' ? '#3B82F6' : '#334155');
+      roundRect(ctx, -72, 42, 144, 72, 34);
+      ctx.fill();
+      ctx.stroke();
+      // 衣领亮点
+      ctx.fillStyle = '#F8FAFC';
+      ctx.beginPath();
+      ctx.moveTo(-24, 42);
+      ctx.lineTo(0, 68);
+      ctx.lineTo(24, 42);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+    }
+
+    // 1. 物种专属耳朵/头饰
+    if (species.id === 'shiba') {
+      // 柴犬尖耳
+      [-1, 1].forEach((s) => {
+        ctx.fillStyle = species.fur;
+        ctx.beginPath();
+        ctx.moveTo(s * 24, -52);
+        ctx.lineTo(s * 62, -96);
+        ctx.lineTo(s * 68, -32);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#FCA5A5';
+        ctx.beginPath();
+        ctx.moveTo(s * 34, -52);
+        ctx.lineTo(s * 56, -78);
+        ctx.lineTo(s * 58, -42);
+        ctx.closePath();
+        ctx.fill();
+      });
+    } else if (species.id === 'cat') {
+      // 银渐层立耳
+      [-1, 1].forEach((s) => {
+        ctx.fillStyle = species.fur;
+        ctx.beginPath();
+        ctx.moveTo(s * 20, -48);
+        ctx.lineTo(s * 64, -92);
+        ctx.lineTo(s * 68, -28);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#F9A8D4';
+        ctx.beginPath();
+        ctx.moveTo(s * 30, -50);
+        ctx.lineTo(s * 54, -76);
+        ctx.lineTo(s * 58, -38);
+        ctx.closePath();
+        ctx.fill();
+      });
+    } else if (species.id === 'capy') {
+      // 水豚小圆耳 + 头顶小橘子
+      [-1, 1].forEach((s) => {
+        ctx.fillStyle = species.dark;
+        ctx.beginPath();
+        ctx.ellipse(s * 54, -52, 16, 12, s * 0.4, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+      });
+    } else if (species.id === 'monkey') {
+      // 吗喽大圆招风耳
+      [-1, 1].forEach((s) => {
+        ctx.fillStyle = species.fur;
+        ctx.beginPath();
+        ctx.arc(s * 74, -8, 22, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = species.belly;
+        ctx.beginPath();
+        ctx.arc(s * 74, -8, 12, 0, Math.PI * 2);
+        ctx.fill();
+      });
+    } else if (species.id === 'whale') {
+      // 大肥鲸蓝鳍耳
+      [-1, 1].forEach((s) => {
+        ctx.fillStyle = species.dark;
+        ctx.beginPath();
+        ctx.ellipse(s * 72, -16, 28, 13, s * 0.35, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+      });
+    }
+
+    // 2. 头部轮廓（带柔和立体渐变）
+    const hg = ctx.createRadialGradient(-20, -34, 10, 0, 0, 82);
+    hg.addColorStop(0, species.fur);
+    hg.addColorStop(1, species.id === 'goose' ? '#E2E8F0' : species.fur);
+    ctx.fillStyle = hg;
+    if (species.id === 'capy') {
+      roundRect(ctx, -74, -58, 148, 108, 44);
+      ctx.fill();
+      ctx.stroke();
+    } else if (species.id === 'goose') {
+      ctx.beginPath();
+      ctx.ellipse(0, -10, 56, 66, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      // 鹅头顶标志小黄冠
+      ctx.fillStyle = '#FF9F1C';
+      ctx.beginPath();
+      ctx.arc(0, -70, 14, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    } else {
+      ctx.beginPath();
+      ctx.ellipse(0, -4, 72, 62, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    }
+
+    // 3. 脸部花纹/腮帮/下巴
+    if (species.id === 'shiba' || species.id === 'cat') {
+      ctx.fillStyle = species.belly;
+      ctx.beginPath();
+      ctx.ellipse(0, 24, 52, 30, 0, 0, Math.PI * 2);
+      ctx.fill();
+      if (species.id === 'shiba') {
+        // 柴犬招牌白豆眉
+        ctx.beginPath();
+        ctx.ellipse(-24, -26, 9, 6, -0.2, 0, Math.PI * 2);
+        ctx.ellipse(24, -26, 9, 6, 0.2, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    } else if (species.id === 'monkey') {
+      ctx.fillStyle = species.belly;
+      ctx.beginPath();
+      ctx.ellipse(-20, -14, 24, 24, 0, 0, Math.PI * 2);
+      ctx.ellipse(20, -14, 24, 24, 0, 0, Math.PI * 2);
+      ctx.ellipse(0, 20, 44, 28, 0, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (species.id === 'capy') {
+      ctx.fillStyle = species.belly;
+      ctx.beginPath();
+      ctx.ellipse(0, 14, 42, 26, 0, 0, Math.PI * 2);
+      ctx.fill();
+      // 头顶橘子
+      ctx.fillStyle = '#FF8C24';
+      ctx.beginPath();
+      ctx.arc(0, -72, 16, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    } else if (species.id === 'whale') {
+      ctx.fillStyle = species.belly;
+      ctx.beginPath();
+      ctx.ellipse(0, 28, 54, 26, 0, 0, Math.PI * 2);
+      ctx.fill();
+      // 头顶呆毛
+      ctx.beginPath();
+      ctx.moveTo(0, -64);
+      ctx.quadraticCurveTo(18, -88, 28, -72);
+      ctx.stroke();
+    }
+
+    // 腮红
+    ctx.fillStyle = 'rgba(255, 130, 145, 0.55)';
+    ctx.beginPath();
+    ctx.ellipse(-42, 12, 13, 8, 0, 0, Math.PI * 2);
+    ctx.ellipse(42, 12, 13, 8, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 4. 眼睛（支持通缉犯红墨镜 / 眨眼 / 惊恐 / 佛系一字眼）
+    if (shades) {
+      // 招牌通缉犯亮红反光墨镜！一眼识别！
+      ctx.fillStyle = '#EF4444';
+      roundRect(ctx, -56, -24, 48, 26, 8);
+      ctx.fill();
+      ctx.stroke();
+      roundRect(ctx, 8, -24, 48, 26, 8);
+      ctx.fill();
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(-8, -14); ctx.lineTo(8, -14);
+      ctx.stroke();
+      // 墨镜反光斜线
+      ctx.strokeStyle = 'rgba(255,255,255,0.75)';
+      ctx.lineWidth = 4;
+      ctx.beginPath();
+      ctx.moveTo(-46, -20); ctx.lineTo(-34, -4);
+      ctx.moveTo(18, -20); ctx.lineTo(30, -4);
+      ctx.stroke();
+      ctx.strokeStyle = C.ink;
+      ctx.lineWidth = 5;
+    } else if (shocked) {
+      [-26, 26].forEach((ex) => {
+        ctx.fillStyle = C.white;
+        ctx.beginPath();
+        ctx.arc(ex, -8, 13, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = C.ink;
+        ctx.beginPath();
+        ctx.arc(ex, -8, 4, 0, Math.PI * 2);
+        ctx.fill();
+      });
+    } else if (blink || species.id === 'capy') {
+      ctx.beginPath();
+      ctx.moveTo(-38, -8); ctx.lineTo(-14, -8);
+      ctx.moveTo(14, -8);  ctx.lineTo(38, -8);
+      ctx.stroke();
+    } else {
+      [-26, 26].forEach((ex) => {
+        ctx.fillStyle = C.ink;
+        ctx.beginPath();
+        ctx.arc(ex, -8, 9, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = C.white;
+        ctx.beginPath();
+        ctx.arc(ex - 3, -11, 3.2, 0, Math.PI * 2);
+        ctx.fill();
+      });
+      // 邪恶银渐层斜眉
+      if (species.id === 'cat') {
+        ctx.beginPath();
+        ctx.moveTo(-38, -24); ctx.lineTo(-14, -18);
+        ctx.moveTo(38, -24);  ctx.lineTo(14, -18);
+        ctx.stroke();
+      }
+    }
+
+    // 5. 嘴巴/喙
+    if (species.id === 'goose') {
+      ctx.fillStyle = '#FF7A24';
+      ctx.beginPath();
+      ctx.ellipse(0, 16, 26, 14, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    } else {
+      // 小鼻子
+      ctx.fillStyle = C.ink;
+      ctx.beginPath();
+      ctx.ellipse(0, 8, 8, 5.5, 0, 0, Math.PI * 2);
+      ctx.fill();
+      // 嘴
+      if (shocked) {
+        ctx.beginPath();
+        ctx.arc(0, 26, 11, 0, Math.PI * 2);
+        ctx.stroke();
+      } else {
+        ctx.beginPath();
+        ctx.moveTo(0, 13);
+        ctx.quadraticCurveTo(-10, 24, -18, 18);
+        ctx.moveTo(0, 13);
+        ctx.quadraticCurveTo(10, 24, 18, 18);
+        ctx.stroke();
+      }
+    }
+
+    // 心虚冷汗滴
+    if (nervous && !o.headOnly) {
+      ctx.fillStyle = '#60A5FA';
+      ctx.beginPath();
+      ctx.moveTo(52, -48);
+      ctx.quadraticCurveTo(64, -30, 52, -24);
+      ctx.quadraticCurveTo(40, -30, 52, -48);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+    }
+
+    ctx.restore();
+  }
+
+  // X 光机透视物件矢量绘制（清晰高对比，违禁品自带红框闪烁警示）
+  function drawXrayItem(icon, cx, cy, isDanger) {
+    ctx.save();
+    ctx.translate(cx, cy);
+    const col = isDanger ? C.xrayDanger : C.xrayCyan;
+    ctx.strokeStyle = col;
+    ctx.fillStyle = isDanger ? 'rgba(255, 71, 87, 0.28)' : 'rgba(56, 243, 255, 0.22)';
+    ctx.lineWidth = 4;
+    ctx.lineJoin = 'round';
+
+    if (icon === 'bomb') {
+      ctx.beginPath();
+      ctx.arc(0, 8, 28, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.strokeRect(-10, -28, 20, 10);
+      ctx.beginPath();
+      ctx.moveTo(0, -28);
+      ctx.quadraticCurveTo(16, -42, 26, -30);
+      ctx.stroke();
+      // 炸弹中心危险叉
+      ctx.beginPath();
+      ctx.moveTo(-10, -2); ctx.lineTo(10, 18);
+      ctx.moveTo(10, -2);  ctx.lineTo(-10, 18);
+      ctx.stroke();
+    } else if (icon === 'knife') {
+      // 40米大菜刀剪影
+      ctx.beginPath();
+      ctx.moveTo(-42, 16);
+      ctx.lineTo(-14, 16);
+      ctx.lineTo(-14, -18);
+      ctx.lineTo(44, -18);
+      ctx.quadraticCurveTo(48, 8, 30, 20);
+      ctx.lineTo(-42, 20);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+    } else if (icon === 'duck') {
+      // 走私烤鸭腿剪影
+      ctx.beginPath();
+      ctx.ellipse(-8, 0, 30, 20, -0.2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(20, 4); ctx.lineTo(42, 12);
+      ctx.arc(44, 10, 6, 0, Math.PI * 2);
+      ctx.stroke();
+    } else if (icon === 'fish') {
+      // 臭鳜鱼骨架剪影
+      ctx.beginPath();
+      ctx.ellipse(-4, 0, 32, 18, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(28, 0); ctx.lineTo(44, -14); ctx.lineTo(44, 14); ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      // 臭气波浪
+      [-14, 0, 14].forEach((ox) => {
+        ctx.beginPath();
+        ctx.moveTo(ox, -24); ctx.quadraticCurveTo(ox + 6, -32, ox, -38);
+        ctx.stroke();
+      });
+    } else if (icon === 'orange') {
+      ctx.beginPath();
+      ctx.arc(0, 4, 26, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.ellipse(8, -24, 12, 5, -0.4, 0, Math.PI * 2);
+      ctx.stroke();
+    } else if (icon === 'coffee') {
+      roundRect(ctx, -20, -22, 40, 50, 6);
+      ctx.fill();
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(-24, -22); ctx.lineTo(24, -22);
+      ctx.moveTo(6, -22); ctx.lineTo(12, -38);
+      ctx.stroke();
+    } else if (icon === 'slipper') {
+      ctx.beginPath();
+      ctx.ellipse(0, 2, 18, 32, 0.25, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(-12, 4); ctx.lineTo(0, -14); ctx.lineTo(12, 4);
+      ctx.stroke();
+    } else if (icon === 'camera') {
+      roundRect(ctx, -30, -18, 60, 40, 8);
+      ctx.fill();
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(0, 2, 13, 0, Math.PI * 2);
+      ctx.stroke();
+    } else {
+      // U型枕
+      ctx.beginPath();
+      ctx.arc(0, 4, 26, Math.PI * 0.85, Math.PI * 2.15);
+      ctx.lineWidth = 12;
+      ctx.stroke();
+    }
+
+    ctx.restore();
+  }
+
+  // =========================================================================
+  // 9. 场景绘制：航站楼安检窗 + 今日通缉令 + 桌面护照 + X 光扫描仪 + 双印章按钮
+  // =========================================================================
+  function drawTerminalAndWindow() {
+    // 航站楼深蓝背景
+    const bg = ctx.createLinearGradient(0, 0, 0, 580);
+    bg.addColorStop(0, C.hallTop);
+    bg.addColorStop(1, C.hallBot);
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, W, 580);
+
+    // 柔和顶部光柱
+    ctx.fillStyle = 'rgba(147, 197, 253, 0.06)';
+    [140, 340, 540].forEach((bx) => {
+      ctx.beginPath();
+      ctx.moveTo(bx - 18, 0);
+      ctx.lineTo(bx + 18, 0);
+      ctx.lineTo(bx + 95, 560);
+      ctx.lineTo(bx - 95, 560);
+      ctx.closePath();
+      ctx.fill();
+    });
+
+    // 安检隔离大玻璃窗（位于左上安全区下方：x: 34..404, y: 184..528）
+    const winX = 34;
+    const winY = 184;
+    const winW = 370;
+    const winH = 344;
+
+    roundRect(ctx, winX - 8, winY - 8, winW + 16, winH + 16, 18);
+    ctx.fillStyle = '#0F1C30';
+    ctx.fill();
+    ctx.lineWidth = 5;
+    ctx.strokeStyle = C.ink;
+    ctx.stroke();
+
+    ctx.save();
+    roundRect(ctx, winX, winY, winW, winH, 12);
+    ctx.clip();
+
+    // 窗内大厅背景 + 身高标尺线（经典海关/审讯背景质感）
+    ctx.fillStyle = '#1E3A5F';
+    ctx.fillRect(winX, winY, winW, winH);
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.1)';
+    ctx.lineWidth = 2;
+    for (let y = winY + 34; y < winY + winH; y += 36) {
+      ctx.beginPath();
+      ctx.moveTo(winX, y);
+      ctx.lineTo(winX + winW, y);
+      ctx.stroke();
+    }
+
+    // 抓贼红蓝警灯背景闪烁
+    if (state.sirenTimer > 0) {
+      const redSide = Math.sin(state.clock * 28) > 0;
+      ctx.fillStyle = redSide ? 'rgba(239, 68, 68, 0.28)' : 'rgba(59, 130, 246, 0.28)';
+      ctx.fillRect(winX, winY, winW, winH);
+    }
+
+    // 绘制当前窗前旅客（带弹簧滑入与离开动画）
+    if (state.traveler) {
+      const tr = state.traveler;
+      const slideIn = easeOutBack(tr.enterT);
+      let tx = winX + winW / 2 - (1 - slideIn) * 280;
+      let ty = winY + winH - 72 + Math.sin(state.clock * 3.4) * 3;
+      if (tr.exitDir === 1) tx += tr.exitT * 360;
+      if (tr.exitDir === -1) ty += tr.exitT * 45;
+
+      const isBlink = ((state.clock + tr.blinkPhase) % 3.4) < 0.14;
+      drawAnimalCharacter(tr.actual, tx, ty, 1.32, {
+        blink: isBlink,
+        shades: tr.wearingWantedShades,
+        nervous: tr.nervous,
+        shocked: tr.exitDir === -1
+      });
+    }
+
+    // 玻璃斜高光
+    ctx.fillStyle = C.glassTint;
+    ctx.beginPath();
+    ctx.moveTo(winX + 40, winY);
+    ctx.lineTo(winX + 120, winY);
+    ctx.lineTo(winX + 30, winY + winH);
+    ctx.lineTo(winX - 50, winY + winH);
+    ctx.closePath();
+    ctx.fill();
+
+    // 抓捕铁栏杆“哐当”落下！
+    if (state.barsDrop > 0.01) {
+      const dropY = winY - winH + easeOutBack(state.barsDrop) * winH;
+      ctx.fillStyle = '#334155';
+      ctx.strokeStyle = C.ink;
+      ctx.lineWidth = 4;
+      for (let bx = winX + 28; bx < winX + winW - 10; bx += 52) {
+        ctx.fillRect(bx, dropY, 16, winH);
+        ctx.strokeRect(bx, dropY, 16, winH);
+      }
+      ctx.fillStyle = '#475569';
+      ctx.fillRect(winX, dropY + winH - 22, winW, 22);
+      ctx.strokeRect(winX, dropY + winH - 22, winW, 22);
+    }
+
+    ctx.restore();
+
+    // 窗上方旅客对话气泡
+    if (state.traveler && state.traveler.enterT > 0.5) {
+      const tr = state.traveler;
+      ctx.save();
+      ctx.font = 'bold 21px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
+      const tw = ctx.measureText(tr.quote).width;
+      const bw = Math.min(354, Math.max(180, tw + 30));
+      const bx = winX + (winW - bw) / 2;
+      const by = winY + 12;
+      roundRect(ctx, bx, by, bw, 44, 16);
+      ctx.fillStyle = tr.exitDir === -1 ? '#FEE2E2' : '#FFFFFF';
+      ctx.fill();
+      ctx.lineWidth = 3.5;
+      ctx.strokeStyle = C.ink;
+      ctx.stroke();
+      ctx.fillStyle = C.ink;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(tr.quote, bx + bw / 2, by + 23);
+      ctx.restore();
+    }
+
+    // 窗右侧（仍在安全区内 x: 418..576）：今日通缉令海报！
+    const wx = 418;
+    const wy = 184;
+    const ww = 158;
+    const wh = 224;
+    ctx.save();
+    roundRect(ctx, wx, wy, ww, wh, 12);
+    ctx.fillStyle = '#FEF3C7';
+    ctx.fill();
+    ctx.lineWidth = 4;
+    ctx.strokeStyle = C.ink;
+    ctx.stroke();
+
+    // 顶部红条
+    roundRect(ctx, wx + 8, wy + 8, ww - 16, 36, 8);
+    ctx.fillStyle = C.denyRed;
+    ctx.fill();
+    ctx.fillStyle = C.white;
+    ctx.font = '900 20px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('🚨 今日通缉', wx + ww / 2, wy + 27);
+
+    // 通缉犯缩略肖像（戴招牌红墨镜）
+    drawAnimalCharacter(state.wantedSpecies, wx + ww / 2, wy + 106, 0.55, { headOnly: true, shades: true });
+
+    ctx.fillStyle = C.ink;
+    ctx.font = '900 17px sans-serif';
+    ctx.fillText(state.wantedSpecies.name, wx + ww / 2, wy + 168);
+    ctx.fillStyle = C.denyRedDark;
+    ctx.font = 'bold 15px sans-serif';
+    ctx.fillText('特征: 红墨镜', wx + ww / 2, wy + 196);
+    ctx.restore();
+
+    // 通缉令下方：当前执法连击/神探徽章
+    if (state.streak >= 2) {
+      roundRect(ctx, 418, 424, 158, 96, 16);
+      ctx.fillStyle = state.streak >= 4 ? '#EA580C' : '#1E40AF';
+      ctx.fill();
+      ctx.lineWidth = 4;
+      ctx.strokeStyle = C.gold;
+      ctx.stroke();
+      ctx.fillStyle = C.gold;
+      ctx.font = '900 32px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(`🔥 ${state.streak}连`, 497, 458);
+      ctx.fillStyle = C.white;
+      ctx.font = 'bold 16px sans-serif';
+      ctx.fillText(state.streak >= 5 ? '×2.0 神探!' : '4连奖+3秒', 497, 496);
+    }
+
+    // 安检台木桌面（y: 534..1280）
+    const deskGrad = ctx.createLinearGradient(0, 534, 0, H);
+    deskGrad.addColorStop(0, C.deskTop);
+    deskGrad.addColorStop(0.55, '#B2885E');
+    deskGrad.addColorStop(1, C.deskDark);
+    ctx.fillStyle = deskGrad;
+    ctx.fillRect(0, 534, W, H - 534);
+    ctx.fillStyle = C.ink;
+    ctx.fillRect(0, 532, W, 6);
+  }
+
+  function drawDeskPassportAndXray() {
+    if (!state.traveler) return;
+    const tr = state.traveler;
+    const slide = easeOutBack(tr.enterT);
+
+    // 1. 左侧桌面：《汪星登机护照》（x: 34..366, y: 556..930）
+    const px = 34;
+    const py = 558 + (1 - slide) * 140;
+    const pw = 332;
+    const ph = 372;
+
+    ctx.save();
+    // 护照阴影
+    roundRect(ctx, px + 6, py + 8, pw, ph, 18);
+    ctx.fillStyle = 'rgba(15, 20, 32, 0.35)';
+    ctx.fill();
+
+    // 纸纹内页
+    roundRect(ctx, px, py, pw, ph, 18);
+    ctx.fillStyle = paperPattern || C.paper;
+    ctx.fill();
+    ctx.lineWidth = 5;
+    ctx.strokeStyle = C.ink;
+    ctx.stroke();
+
+    // 护照顶部海军蓝眉标
+    roundRect(ctx, px + 8, py + 8, pw - 16, 46, 12);
+    ctx.fillStyle = C.passportNavy;
+    ctx.fill();
+    ctx.fillStyle = C.gold;
+    ctx.font = '900 22px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('🐾 汪星国际登机护照', px + pw / 2, py + 32);
+
+    // 证件照片小框
+    const phX = px + 18;
+    const phY = py + 72;
+    roundRect(ctx, phX, phY, 108, 122, 10);
+    ctx.fillStyle = '#DBEAFE';
+    ctx.fill();
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = '#64748B';
+    ctx.stroke();
+    ctx.save();
+    roundRect(ctx, phX, phY, 108, 122, 10);
+    ctx.clip();
+    drawAnimalCharacter(tr.passportSpecies, phX + 54, phY + 64, 0.54, { headOnly: false });
+    ctx.restore();
+
+    // 右侧文字字段（字大清晰，手机小屏一眼读完！）
+    const tx = px + 140;
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#64748B';
+    ctx.font = 'bold 15px sans-serif';
+    ctx.fillText('姓名', tx, py + 86);
+    ctx.fillStyle = C.ink;
+    ctx.font = '900 22px sans-serif';
+    ctx.fillText(tr.name, tx, py + 112);
+
+    ctx.fillStyle = '#64748B';
+    ctx.font = 'bold 15px sans-serif';
+    ctx.fillText('登记物种', tx, py + 146);
+    ctx.fillStyle = '#1E3A8A';
+    ctx.font = '900 22px sans-serif';
+    ctx.fillText(tr.passportSpecies.name, tx, py + 172);
+
+    // 下半区横线分隔
+    ctx.strokeStyle = C.paperLine;
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.moveTo(px + 18, py + 214);
+    ctx.lineTo(px + pw - 18, py + 214);
+    ctx.stroke();
+
+    ctx.fillStyle = '#64748B';
+    ctx.font = 'bold 16px sans-serif';
+    ctx.fillText('目的地', px + 22, py + 238);
+    ctx.fillStyle = C.ink;
+    ctx.font = '900 22px sans-serif';
+    ctx.fillText(tr.dest, px + 102, py + 238);
+
+    ctx.fillStyle = '#64748B';
+    ctx.font = 'bold 16px sans-serif';
+    ctx.fillText('有效期至', px + 22, py + 278);
+    ctx.fillStyle = tr.expiry.startsWith('2029') ? '#0F766E' : '#B91C1C';
+    ctx.font = '900 24px monospace';
+    ctx.fillText(tr.expiry, px + 108, py + 278);
+
+    // 底部防伪章（正常是蓝章“汪星海关签发”，假证是滑稽歪红章“拼夕夕假证”！）
+    ctx.save();
+    ctx.translate(px + pw - 96, py + 324);
+    ctx.rotate(tr.isFakeSeal ? -0.18 : 0.04);
+    roundRect(ctx, -78, -22, 156, 44, 8);
+    ctx.strokeStyle = tr.isFakeSeal ? '#DC2626' : '#2563EB';
+    ctx.lineWidth = 3.5;
+    ctx.stroke();
+    ctx.fillStyle = tr.isFakeSeal ? '#DC2626' : '#2563EB';
+    ctx.font = '900 18px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(tr.isFakeSeal ? '拼夕夕假证★' : '汪星官方签发', 0, 1);
+    ctx.restore();
+
+    // 玩家盖下的实体弹簧大印章！
+    if (state.stampAnim) {
+      const sa = state.stampAnim;
+      const sc = 1 + (1 - easeOutBack(sa.t)) * 1.1;
+      const isPass = sa.type === 'pass';
+      ctx.save();
+      ctx.translate(px + pw / 2, py + ph / 2);
+      ctx.rotate(sa.angle);
+      ctx.scale(sc, sc);
+      ctx.globalAlpha = Math.min(0.92, sa.t * 1.8);
+      roundRect(ctx, -118, -46, 236, 92, 14);
+      ctx.fillStyle = isPass ? 'rgba(34, 197, 94, 0.16)' : 'rgba(239, 68, 68, 0.18)';
+      ctx.fill();
+      ctx.lineWidth = 8;
+      ctx.strokeStyle = isPass ? C.passGreenDark : C.denyRedDark;
+      ctx.stroke();
+      ctx.fillStyle = isPass ? C.passGreenDark : C.denyRedDark;
+      ctx.font = '900 42px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(isPass ? '准予登机' : '当场拿下', 0, 2);
+      ctx.restore();
+    }
+
+    ctx.restore();
+
+    // 2. 右侧桌面：赛博 X 光行李透视仪（严格在安全区内 x: 382..576, y: 558..930）
+    const xx = 382;
+    const xy = 558;
+    const xw = 194;
+    const xh = 372;
+
+    ctx.save();
+    roundRect(ctx, xx, xy, xw, xh, 18);
+    ctx.fillStyle = '#1E293B';
+    ctx.fill();
+    ctx.lineWidth = 5;
+    ctx.strokeStyle = C.ink;
+    ctx.stroke();
+
+    // X 光标题灯
+    ctx.fillStyle = C.xrayCyan;
+    ctx.font = '900 18px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('📡 X光行李透视', xx + xw / 2, xy + 30);
+
+    // X 光透视屏幕
+    const sx = xx + 12;
+    const sy = xy + 52;
+    const sw = xw - 24;
+    const sh = 248;
+    roundRect(ctx, sx, sy, sw, sh, 12);
+    ctx.fillStyle = C.xrayBg;
+    ctx.fill();
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = tr.bagDanger ? C.xrayDanger : '#155E75';
+    ctx.stroke();
+
+    ctx.save();
+    roundRect(ctx, sx, sy, sw, sh, 12);
+    ctx.clip();
+
+    // 扫描网格线
+    ctx.strokeStyle = 'rgba(56, 243, 255, 0.1)';
+    ctx.lineWidth = 1.5;
+    for (let gy = sy; gy < sy + sh; gy += 22) {
+      ctx.beginPath(); ctx.moveTo(sx, gy); ctx.lineTo(sx + sw, gy); ctx.stroke();
+    }
+
+    // 行李箱轮廓
+    roundRect(ctx, sx + 16, sy + 44, sw - 32, 160, 14);
+    ctx.strokeStyle = 'rgba(56, 243, 255, 0.35)';
+    ctx.lineWidth = 3;
+    ctx.stroke();
+
+    // 透视箱内物品
+    drawXrayItem(tr.bagItem.icon, sx + sw / 2, sy + 126, tr.bagDanger);
+
+    // 激光扫描横线上下往复
+    const scanY = sy + tr.xrayScan * sh;
+    ctx.fillStyle = tr.bagDanger ? 'rgba(255, 71, 87, 0.45)' : 'rgba(56, 243, 255, 0.45)';
+    ctx.fillRect(sx, scanY - 2, sw, 4);
+    ctx.restore();
+
+    // 下方识别物品标签（静音也能 1 秒看清是什么东西）
+    roundRect(ctx, xx + 12, xy + 312, xw - 24, 44, 10);
+    ctx.fillStyle = tr.bagDanger ? 'rgba(239, 68, 68, 0.24)' : 'rgba(15, 118, 110, 0.32)';
+    ctx.fill();
+    ctx.fillStyle = tr.bagDanger ? '#FCA5A5' : '#A5F3FC';
+    ctx.font = '900 18px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(tr.bagItem.label, xx + xw / 2, xy + 335);
+
+    ctx.restore();
+  }
+
+  function drawActionButtons() {
+    // 左按钮：✅ 放行（绿章）  右按钮：🚨 拿下（红章），均在安全区内
+    [
+      { r: PASS_BTN, top: '#4ADE80', bot: '#16A34A', label: '✅ 准予放行', sub: '证件行李全合规' },
+      { r: DENY_BTN, top: '#F87171', bot: '#DC2626', label: '🚨 当场拿下', sub: '发现破绽/违禁品' }
+    ].forEach((btn) => {
+      const r = btn.r;
+      ctx.save();
+      roundRect(ctx, r.x, r.y + 7, r.w, r.h, 26);
+      ctx.fillStyle = 'rgba(10, 15, 28, 0.55)';
+      ctx.fill();
+
+      roundRect(ctx, r.x, r.y, r.w, r.h, 26);
+      const g = ctx.createLinearGradient(0, r.y, 0, r.y + r.h);
+      g.addColorStop(0, btn.top);
+      g.addColorStop(1, btn.bot);
+      ctx.fillStyle = g;
+      ctx.fill();
+      ctx.lineWidth = 5;
+      ctx.strokeStyle = C.ink;
+      ctx.stroke();
+
+      ctx.fillStyle = C.white;
+      ctx.font = '900 30px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(btn.label, r.x + r.w / 2, r.y + 38);
+
+      ctx.fillStyle = 'rgba(255,255,255,0.9)';
+      ctx.font = 'bold 16px sans-serif';
+      ctx.fillText(btn.sub, r.x + r.w / 2, r.y + 72);
+      ctx.restore();
+    });
+
+    // 首屏轻呼吸引导（首次点击后立刻消失）
+    if (state.phase === 'ready') {
+      ctx.fillStyle = C.gold;
+      ctx.font = 'bold 20px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText('👆 核对旅客本人 + 护照 + X光行李，单击下方盖章！', 302, 1084);
+    }
+  }
+
+  function drawHUD() {
+    ctx.save();
+    // 顶部标题与静音按钮
+    ctx.fillStyle = C.white;
+    ctx.font = '900 28px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('修勾安检官', 34, 64);
+
+    roundRect(ctx, MUTE_BTN.x, MUTE_BTN.y, MUTE_BTN.w, MUTE_BTN.h, 14);
+    ctx.fillStyle = 'rgba(13, 22, 38, 0.72)';
+    ctx.fill();
+    ctx.lineWidth = 2.5;
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.36)';
+    ctx.stroke();
+    ctx.font = '24px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(AudioEngine.muted ? '🔇' : '🔊', MUTE_BTN.x + MUTE_BTN.w / 2, MUTE_BTN.y + MUTE_BTN.h / 2 + 1);
+
+    // 红心生命值（紧挨静音按钮右侧，避开右侧 1/6）
+    let hearts = '';
+    for (let i = 0; i < MAX_LIVES; i++) hearts += i < state.lives ? '❤️' : '🖤';
+    ctx.font = '26px sans-serif';
+    ctx.textAlign = 'left';
+    ctx.fillText(hearts, 360, 65);
+
+    // 顶部精简数据卡（x: 34..576, y: 96..164）
+    roundRect(ctx, 34, 96, 542, 68, 18);
+    ctx.fillStyle = 'rgba(11, 20, 38, 0.82)';
+    ctx.fill();
+    ctx.lineWidth = 3;
+    const urgent = state.phase === 'playing' && state.timeLeft <= 10;
+    ctx.strokeStyle = urgent ? C.denyRed : 'rgba(126, 196, 247, 0.45)';
+    ctx.stroke();
+
+    // 分数
+    ctx.fillStyle = '#93C5FD';
+    ctx.font = 'bold 17px sans-serif';
+    ctx.fillText('绩效分', 52, 118);
+    ctx.fillStyle = C.gold;
+    ctx.font = '900 34px -apple-system, BlinkMacSystemFont, sans-serif';
+    ctx.fillText(String(state.score), 52, 146);
+
+    // 查验统计
+    ctx.fillStyle = '#E2E8F0';
+    ctx.font = 'bold 18px sans-serif';
+    ctx.fillText(`查获 ${state.arrestCount} 人`, 216, 118);
+    ctx.fillText(`最高 ${state.best}`, 216, 146);
+
+    // 倒计时胶囊
+    const sec = Math.ceil(state.timeLeft);
+    roundRect(ctx, 444, 107, 114, 46, 14);
+    ctx.fillStyle = urgent ? C.denyRed : '#1E3A5F';
+    ctx.fill();
+    ctx.fillStyle = C.white;
+    ctx.font = '900 28px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(sec + 's', 501, 131);
+
+    // 判对/判错清晰破绽提示条（浮于桌面与窗口交界处，一眼看懂对错原因！）
+    if (state.feedbackBanner) {
+      const fb = state.feedbackBanner;
+      roundRect(ctx, 42, 490, 524, 62, 18);
+      ctx.fillStyle = fb.ok ? 'rgba(21, 128, 61, 0.96)' : 'rgba(185, 28, 28, 0.96)';
+      ctx.fill();
+      ctx.lineWidth = 4;
+      ctx.strokeStyle = C.white;
+      ctx.stroke();
+      ctx.fillStyle = C.white;
+      ctx.font = '900 22px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText(`${fb.title} ${fb.detail}`, 304, 522);
+    }
+
+    ctx.restore();
+  }
+
+  function drawGameOver() {
+    if (state.phase !== 'gameover') return;
+    const rank = getRank(state.score);
+    const acc = state.checkedCount > 0 ? Math.round((state.correctCount / state.checkedCount) * 100) : 0;
+
+    ctx.save();
+    ctx.fillStyle = 'rgba(7, 12, 24, 0.8)';
+    ctx.fillRect(0, 0, W, H);
+
+    const cardX = 42;
+    const cardY = 186;
+    const cardW = 516;
+    const cardH = 730;
+    const cx = cardX + cardW / 2;
+
+    roundRect(ctx, cardX, cardY, cardW, cardH, 30);
+    ctx.fillStyle = '#FBF4E4';
+    ctx.fill();
+    ctx.lineWidth = 6;
+    ctx.strokeStyle = C.passportNavy;
+    ctx.stroke();
+
+    // 抬头公文横幅
+    roundRect(ctx, cardX + 20, cardY + 22, cardW - 40, 60, 14);
+    ctx.fillStyle = C.passportNavy;
+    ctx.fill();
+    ctx.fillStyle = C.gold;
+    ctx.font = '900 28px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(state.lives <= 0 ? '🚨 失误满3次 · 停职评定' : '🐾 汪星海关 · 绩效评定书', cx, cardY + 53);
+
+    ctx.fillStyle = '#64748B';
+    ctx.font = 'bold 21px sans-serif';
+    ctx.fillText('本班安检总绩效分', cx, cardY + 120);
+
+    ctx.fillStyle = C.ink;
+    ctx.font = '900 100px -apple-system, BlinkMacSystemFont, sans-serif';
+    ctx.fillText(String(state.score), cx, cardY + 198);
+
+    if (state.newBest && state.score > 0) {
+      roundRect(ctx, cx + 96, cardY + 144, 114, 34, 17);
+      ctx.fillStyle = C.denyRed;
+      ctx.fill();
+      ctx.fillStyle = C.white;
+      ctx.font = '900 17px sans-serif';
+      ctx.fillText('新纪录!', cx + 153, cardY + 162);
+    }
+
+    roundRect(ctx, cardX + 54, cardY + 272, cardW - 108, 70, 35);
+    ctx.fillStyle = '#1E3A5F';
+    ctx.fill();
+    ctx.fillStyle = C.gold;
+    ctx.font = '900 32px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
+    ctx.fillText(`${rank.badge} ${rank.title}`, cx, cardY + 308);
+
+    ctx.fillStyle = '#334155';
+    ctx.font = 'bold 20px sans-serif';
+    ctx.fillText(rank.desc, cx, cardY + 374);
+
+    const stats = [
+      { label: '准确率', val: `${acc}% (${state.correctCount}/${state.checkedCount})` },
+      { label: '查获违禁', val: `${state.arrestCount} 人` },
+      { label: '最高连判', val: `${state.maxStreak} 连` }
+    ];
+    stats.forEach((st, idx) => {
+      const bw = 148;
+      const bx = cardX + 26 + idx * (bw + 10);
+      const by = cardY + 408;
+      roundRect(ctx, bx, by, bw, 94, 16);
+      ctx.fillStyle = '#EDE4D0';
+      ctx.fill();
+      ctx.fillStyle = '#64748B';
+      ctx.font = 'bold 17px sans-serif';
+      ctx.fillText(st.label, bx + bw / 2, by + 28);
+      ctx.fillStyle = C.ink;
+      ctx.font = '900 22px sans-serif';
+      ctx.fillText(st.val, bx + bw / 2, by + 64);
+    });
+
+    ctx.fillStyle = '#B45309';
+    ctx.font = 'bold 21px sans-serif';
+    ctx.fillText('💬 截图去评论区晒绩效，看看谁最火眼金睛！', cx, cardY + 546);
+
+    roundRect(ctx, RESTART_BTN.x, RESTART_BTN.y, RESTART_BTN.w, RESTART_BTN.h, 43);
+    const btnGrad = ctx.createLinearGradient(0, RESTART_BTN.y, 0, RESTART_BTN.y + RESTART_BTN.h);
+    btnGrad.addColorStop(0, '#FFE066');
+    btnGrad.addColorStop(1, '#F5B800');
+    ctx.fillStyle = btnGrad;
+    ctx.fill();
+    ctx.lineWidth = 5;
+    ctx.strokeStyle = C.ink;
+    ctx.stroke();
+
+    ctx.fillStyle = C.ink;
+    ctx.font = '900 32px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
+    ctx.fillText('单击重新上岗安检', RESTART_BTN.x + RESTART_BTN.w / 2, RESTART_BTN.y + RESTART_BTN.h / 2 + 2);
+
+    ctx.restore();
+  }
+
+  function drawEffects() {
+    for (const p of state.particles) {
+      ctx.save();
+      ctx.globalAlpha = Math.max(0, p.life / p.maxLife);
+      ctx.fillStyle = p.color;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+    for (const pop of state.popups) {
+      ctx.save();
+      ctx.globalAlpha = Math.min(1, pop.life / 0.35);
+      ctx.font = `900 ${pop.size}px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.lineWidth = 7;
+      ctx.strokeStyle = C.ink;
+      ctx.strokeText(pop.text, pop.x, pop.y);
+      ctx.fillStyle = pop.color;
+      ctx.fillText(pop.text, pop.x, pop.y);
+      ctx.restore();
+    }
+    if (state.flashAlpha > 0) {
+      ctx.save();
+      ctx.globalAlpha = state.flashAlpha;
+      ctx.fillStyle = state.flashColor;
+      ctx.fillRect(0, 0, W, H);
+      ctx.restore();
+    }
+  }
+
+  function render() {
+    ctx.save();
+    ctx.scale(dpr, dpr);
+
+    if (state.shake > 0) {
+      const m = state.shake * 16;
+      ctx.translate((Math.random() - 0.5) * m, (Math.random() - 0.5) * m);
+    }
+
+    drawTerminalAndWindow();
+    drawDeskPassportAndXray();
+    drawActionButtons();
+    drawHUD();
+    drawEffects();
+    drawGameOver();
+
+    ctx.restore();
+  }
+
+  window.__CUSTOMS_GAME__ = { state, resetGame, submitVerdict };
+
+  resetGame(false);
+  let last = performance.now();
+  function loop(now) {
+    const dt = Math.min(0.05, Math.max(0, (now - last) / 1000));
+    last = now;
+    update(dt);
+    render();
+    requestAnimationFrame(loop);
+  }
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
